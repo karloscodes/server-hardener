@@ -30,7 +30,7 @@ else
 fi
 
 skip_test() {
-  echo "  skip - $1 (requires GNU grep -P; not available on this platform)"
+  echo "  skip - $1 (requires ${2:-GNU grep -P}; not available on this platform)"
   skip=$((skip + 1))
 }
 
@@ -222,6 +222,39 @@ if command -v jq >/dev/null 2>&1; then
   unset -f tailscale
 else
   skip_test "tailscale_key_expiry (needs jq)"
+fi
+
+# --- Users' time zone and the restart time --------------------------------
+echo "detect_users_timezone"
+zonedir="$(mktemp -d)"
+REBOOT_CONF="$zonedir/50unattended-upgrades-local"
+printf '%s\n' "// server-hardener: restart at 04:30 in America/New_York (the users' time zone)" 'Unattended-Upgrade::Automatic-Reboot-Time "09:30";' > "$REBOOT_CONF"
+assert_eq "reads the zone that the last run wrote" "America/New_York" "$(detect_users_timezone)"
+printf '%s\n' 'Unattended-Upgrade::Automatic-Reboot-Time "04:30";' > "$REBOOT_CONF"
+assert_eq "UTC on a box hardened before the zone, which keeps its 04:30" "UTC" "$(detect_users_timezone)"
+printf '%s\n' "// server-hardener: restart at 04:30 in Mars/Olympus (the users' time zone)" > "$REBOOT_CONF"
+assert_eq "UTC when the file names a zone that does not exist" "UTC" "$(detect_users_timezone)"
+REBOOT_CONF="$zonedir/does_not_exist"
+assert_eq "UTC when the file does not exist, also under set -e and pipefail" "UTC" "$(set -euo pipefail; detect_users_timezone)"
+rm -rf "$zonedir"
+
+echo "valid_timezone"
+assert_eq "accepts a zone name" "yes" "$(valid_timezone America/New_York && echo yes || echo no)"
+assert_eq "accepts UTC" "yes" "$(valid_timezone UTC && echo yes || echo no)"
+assert_eq "refuses a zone that tzdata does not know" "no" "$(valid_timezone Mars/Olympus && echo yes || echo no)"
+assert_eq "refuses a path out of the zone folder" "no" "$(valid_timezone ../../etc/passwd && echo yes || echo no)"
+assert_eq "refuses a quote, which would break date" "no" "$(valid_timezone 'America/New_York"' && echo yes || echo no)"
+assert_eq "refuses an empty answer" "no" "$(valid_timezone '' && echo yes || echo no)"
+
+echo "reboot_time_for_zone"
+if date -d "2025-01-15" >/dev/null 2>&1; then
+  assert_eq "04:30 in New York is 09:30 on a UTC clock" "09:30" "$(TZ=UTC reboot_time_for_zone America/New_York)"
+  assert_eq "04:30 in Los Angeles is 12:30 on a UTC clock" "12:30" "$(TZ=UTC reboot_time_for_zone America/Los_Angeles)"
+  assert_eq "04:30 in Madrid is 03:30 on a UTC clock" "03:30" "$(TZ=UTC reboot_time_for_zone Europe/Madrid)"
+  assert_eq "UTC keeps the 04:30 that boxes had before" "04:30" "$(TZ=UTC reboot_time_for_zone UTC)"
+  assert_eq "a server on New York time restarts at 04:30 on its clock" "04:30" "$(TZ=America/New_York reboot_time_for_zone America/New_York)"
+else
+  skip_test "reboot_time_for_zone (converts 04:30 to the server clock)" "GNU date"
 fi
 
 # --- Cloudflare CIDR validation (fetch_cloudflare_ranges's regex) ---------

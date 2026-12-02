@@ -99,6 +99,36 @@ suggest_open_ports() {
   echo "$(detect_open_ports) $(detect_listening_web_ports)" | tr ' ' '\n' | grep -v '^$' | sort -un | tr '\n' ' ' | sed 's/[[:space:]]*$//' || true
 }
 
+# Security updates restart the box at 04:30 in the users' time zone. The
+# server's own clock (UTC on most boxes) says nothing about when its users
+# sleep. setup_unattended_upgrades writes the zone in a comment of this file,
+# so the wizard and fix read it back. A box hardened before has no comment
+# and gets UTC, the 04:30 it had.
+REBOOT_CONF="/etc/apt/apt.conf.d/50unattended-upgrades-local"
+
+detect_users_timezone() {
+  local zone
+  zone="$(sed -n 's|^// server-hardener: restart at 04:30 in \([^ ]*\).*|\1|p' "$REBOOT_CONF" 2>/dev/null | head -1 || true)"
+  if [[ -n "$zone" ]] && valid_timezone "$zone"; then echo "$zone"; else echo "UTC"; fi
+}
+
+# A zone that tzdata knows, like America/New_York. The pattern keeps "..",
+# spaces and quotes out before the name reaches a path or `date`. UTC needs
+# no tzdata, so a box without it can still take the default.
+valid_timezone() {
+  [[ "$1" == "UTC" ]] && return 0
+  local re='^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+)*$'
+  [[ "$1" =~ $re ]] && [[ -f "/usr/share/zoneinfo/$1" ]]
+}
+
+# 04:30 in the users' zone, on the server's clock: the time unattended-upgrades
+# reads. It converts with January's offsets, so a run in summer writes the same
+# time as a run in winter. Daylight saving then moves the restart one hour for
+# the users (04:30 or 05:30 in New York).
+reboot_time_for_zone() {
+  date -d "TZ=\"$1\" 2025-01-15 04:30" +%H:%M
+}
+
 # "disabled", the date the node key of this device expires, or "" when it
 # cannot tell (not connected, or no jq yet). Tailscale itself knows: no API
 # token and no marker file needed.
@@ -151,6 +181,13 @@ run_wizard() {
   for port in $(detect_listening_web_ports); do
     [[ " $OPEN_PORTS " == *" $port "* ]] || warn "Port ${port} has a listener on every address, and it is not in your list: it gets no Cloudflare rule."
   done
+
+  echo -e "  ${BLUE}When a security update needs a restart, the box restarts at 04:30 in your users' time zone.${NC}"
+  USERS_TZ="$(ask "Users' time zone (for example America/New_York)" "$(detect_users_timezone)")"
+  until valid_timezone "$USERS_TZ"; do
+    warn "Unknown time zone '${USERS_TZ}'. 'timedatectl list-timezones' lists the names."
+    USERS_TZ="$(ask "Users' time zone" "$(detect_users_timezone)")"
+  done
 }
 
 # --- Summary ------------------------------------------------------------------
@@ -180,7 +217,7 @@ show_summary() {
   info "Fail2ban:            removed if installed (redundant behind Tailscale)"
   info "Public TCP ports:    ${OPEN_PORTS} (Cloudflare on the internet, also on tailscale0)"
   info "Firewall:            UFW (deny incoming, allow outgoing)"
-  info "Unattended upgrades: enabled (auto-reboot 03:30)"
+  info "Unattended upgrades: enabled (restart at 04:30 ${USERS_TZ}, $(reboot_time_for_zone "$USERS_TZ") $(date +%Z) on this box)"
   info "Sysctl hardening:    enabled"
   echo ""
 
@@ -259,10 +296,13 @@ APT::Periodic::Verbose "1";
 EOF
   # 04:30 (not 03:30) so we don't race with app cron jobs that commonly
   # fire at the top/half of the 3 AM hour.
-  write_if_changed /etc/apt/apt.conf.d/50unattended-upgrades-local <<'EOF'
+  local reboot_time
+  reboot_time="$(reboot_time_for_zone "$USERS_TZ")"
+  write_if_changed "$REBOOT_CONF" <<EOF
+// server-hardener: restart at 04:30 in ${USERS_TZ} (the users' time zone)
 Unattended-Upgrade::Remove-Unused-Dependencies "true";
 Unattended-Upgrade::Automatic-Reboot "true";
-Unattended-Upgrade::Automatic-Reboot-Time "04:30";
+Unattended-Upgrade::Automatic-Reboot-Time "${reboot_time}";
 EOF
   enable_service_now unattended-upgrades
   enable_service_now systemd-timesyncd
@@ -470,7 +510,7 @@ Type=oneshot
 ExecStart=${CF_REFRESH_BIN} refresh-cloudflare
 EOF
 
-  # Monday morning, after the 04:30 reboot of unattended upgrades.
+  # Monday morning, 05:00 to 06:00 on the server's clock.
   # Persistent runs a missed week at the next boot.
   write_if_changed "/etc/systemd/system/${CF_REFRESH_UNIT}.timer" <<EOF
 [Unit]
@@ -810,6 +850,9 @@ run_healthcheck() {
 
   # Unattended upgrades
   check "Unattended upgrades enabled" "systemctl is-enabled unattended-upgrades"
+  local reboot_time
+  reboot_time="$(sed -n 's|^Unattended-Upgrade::Automatic-Reboot-Time "\(.*\)";|\1|p' "$REBOOT_CONF" 2>/dev/null || true)"
+  info "Restart for updates: ${reboot_time:-not set} $(date +%Z) (04:30 in $(detect_users_timezone))"
 
   # Tailscale
   check "Tailscale installed" "command -v tailscale"
@@ -906,6 +949,7 @@ run_fix() {
   ADMIN_USER="$(detect_admin_user)"
   OPEN_PORTS="$(suggest_open_ports)"
   [[ -n "$OPEN_PORTS" ]] || OPEN_PORTS="80 443"
+  USERS_TZ="$(detect_users_timezone)"
 
   info "Re-applying self-contained hardening steps..."
   setup_packages

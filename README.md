@@ -31,12 +31,12 @@ The wizard asks a handful of questions, shows a summary of changes, and asks for
 - UFW: deny incoming, allow outgoing — public ports are always **restricted to Cloudflare's IP ranges**, not opened to the whole internet. The same HTTP/S ports are also allowed on `tailscale0`, so the box stays reachable over the tailnet when an ISP blackholes Cloudflare anycast (La Liga / Spain).
 - Fail2ban is **removed if present** — redundant on tailnet-only SSH and risks self-lockout
 - If Docker is present, also closes the [Docker/UFW bypass](https://github.com/chaifeng/ufw-docker) — Docker publishes container ports via its own iptables rules that ignore UFW entirely, so a container's `-p 80:80` can stay reachable from the whole internet even while `ufw status` reports traffic restricted to Cloudflare. This mirrors the same Cloudflare-IP allowlist at the `DOCKER-USER` chain, which Docker actually respects.
-- A weekly timer (`server-hardener-cloudflare.timer`, Monday after the reboot) fetches Cloudflare's ranges and applies them when they changed. A stale list would drop the visitors who come through Cloudflare's new edges. The refresh resets UFW only when the list differs, because a reset leaves the box open for a few seconds. A fetch that fails, returns no range, or returns anything that is not a range changes nothing. The timer runs a copy of the script in `/usr/local/sbin/server-hardener`, which each run of the wizard or `fix` updates.
+- A weekly timer (`server-hardener-cloudflare.timer`, Monday 05:00 to 06:00 on the server's clock) fetches Cloudflare's ranges and applies them when they changed. A stale list would drop the visitors who come through Cloudflare's new edges. The refresh resets UFW only when the list differs, because a reset leaves the box open for a few seconds. A fetch that fails, returns no range, or returns anything that is not a range changes nothing. The timer runs a copy of the script in `/usr/local/sbin/server-hardener`, which each run of the wizard or `fix` updates.
 
 ### Box
 
 - Kernel/network sysctl hardening
-- Unattended security upgrades with auto-reboot at 04:30
+- Unattended security upgrades. When an update needs a restart, the box restarts at 04:30 in your users' time zone. The server's clock stays as it is (UTC on most boxes): the script converts 04:30 to it, with January's offsets. Daylight saving then moves the restart one hour for the users (04:30 or 05:30 in New York). A box hardened before keeps 04:30 UTC until you run the wizard again
 - Health check at the end verifies everything, also:
   - every web port (80, 443) that a process or a container listens on has its Cloudflare rule. A box once got `80` as its ports answer while its proxy listened on 443, and nothing said so
   - the Tailscale key expiry, read from Tailscale itself: a warning with the date when the key will expire
@@ -54,6 +54,7 @@ The wizard asks a handful of questions, shows a summary of changes, and asks for
 | Tailscale auth key | empty | Optional — generate at [Tailscale admin](https://login.tailscale.com/admin/settings/keys). If empty, the script prints a login link and waits up to 10 minutes (`TS_UP_TIMEOUT`) for you to approve the server. |
 | Disable Tailscale key expiry? | yes | Avoids SSH lockout when the node key would otherwise expire. Needs an API access token to apply automatically — leave the token empty to disable it manually later instead. |
 | TCP ports to open | the ports UFW allows now, plus 80/443 when something listens on them; `80 443` on a new box | Public-facing ports. The wizard warns when you leave out a web port that something listens on — always locked to Cloudflare's [published IP ranges](https://www.cloudflare.com/ips/), including at the Docker/iptables layer if Docker is present |
+| Users' time zone | the zone set before; `UTC` on a new box | A name from `timedatectl list-timezones`, for example `America/New_York`. Choose where your users are, not where the server is: a server in Germany can serve the US |
 
 ## Re-running
 
@@ -63,7 +64,7 @@ The script is idempotent — re-run it anytime to:
 - Refresh Cloudflare IP ranges in UFW (and the Docker/UFW bypass fix, if applicable). The weekly timer does this by itself
 - Remove fail2ban from boxes hardened with an older version
 
-It also detects what's already configured and skips re-asking for it: the Tailscale auth key question is skipped if already connected, the key-expiry question is skipped if already disabled, and the admin username / public ports default to whatever's already configured instead of the stock defaults.
+It also detects what's already configured and skips re-asking for it: the Tailscale auth key question is skipped if already connected, the key-expiry question is skipped if already disabled, and the admin username / public ports / users' time zone default to whatever's already configured instead of the stock defaults.
 
 ## Doctor / Fix
 
